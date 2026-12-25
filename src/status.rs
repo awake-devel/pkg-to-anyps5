@@ -748,7 +748,7 @@ fn render_summary(summary: &Summary, color: bool) -> String {
 /// when nothing was moved.
 fn average_speed(bytes: u64, moving: Duration) -> Option<f64> {
     let secs = moving.as_secs_f64();
-    (bytes > 0 && secs > 0.0).then(|| bytes as f64 / secs)
+    (bytes > 0 && secs > 0.0).then_some(bytes as f64 / secs)
 }
 
 fn fg(c: Rgb) -> String {
