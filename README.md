@@ -89,6 +89,11 @@ out/
   app.exe                 with --relink --windows, instead of app.elf
 ```
 
+Files in `sce_module/` that are not modules, such as the `.DS_Store` macOS
+leaves in folders, are reported as skipped and copied to `app0/` only. A
+module there (`.prx`, `.sprx`, `.suprx` or `.debug_prx`) that is not a SELF or
+an ELF is still an error.
+
 `source/` mirrors the game tree because the relinker looks for a needed module
 anywhere beside its input and writes the converted module to the same relative
 path under `app0/` with a `.guest.prx` suffix. That is also where AnyPS5's

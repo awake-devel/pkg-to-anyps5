@@ -343,7 +343,7 @@ impl GameFile for DirectoryFile {
 }
 
 fn select_game_files<'a, T: GameFile>(files: &'a [T], options: &Options) -> Result<(Vec<&'a T>, Vec<&'a T>)> {
-    let executables: Vec<&T> = files.iter().filter(|f| is_relinker_input(f.path()) || is_game_module(f.path())).collect();
+    let executables: Vec<&T> = files.iter().filter(|f| may_be_executable(f.path())).collect();
     let mut resources: Vec<&T> = files.iter().filter(|f| !is_relinker_input(f.path())).collect();
     if !options.only.is_empty() {
         resources.retain(|f| options.only.iter().any(|p| f.path() == p || f.path().starts_with(&format!("{p}/"))));
@@ -367,7 +367,14 @@ fn write_executables<T: GameFile>(
         let path = file.path();
         let required = is_relinker_input(path);
         if file.size() > MAX_EXECUTABLE_SIZE {
-            return Err(T::invalid(format!("{path} is {} bytes, too large for an executable", file.size())));
+            let message = format!("{path} is {} bytes, too large for an executable", file.size());
+            if required {
+                return Err(T::invalid(message));
+            }
+            status.advance(file.size());
+            status.file_done();
+            status.line(format!("  skipped {message}"));
+            continue;
         }
         status.set_file(path);
         let bytes = read_file(file)?;
@@ -383,7 +390,10 @@ fn write_executables<T: GameFile>(
         let elf = match unwrapped {
             Ok(Some(elf)) => elf,
             Ok(None) if required => return Err(T::invalid(format!("{path} is neither a SELF nor an ELF"))),
-            Ok(None) => continue,
+            Ok(None) => {
+                status.line(format!("  skipped {path}: neither a SELF nor an ELF"));
+                continue;
+            }
             Err(err) if required => return Err(T::invalid(format!("{path}: {err}"))),
             Err(err) => {
                 status.line(format!("  skipped {path}: {err}"));
@@ -711,16 +721,33 @@ fn is_windows_safe_path(relative: &str) -> bool {
     })
 }
 
-/// Files the relinker reads from beside its input: the executable and the
-/// modules in sce_module/ (other names it accepts are sce_modules/ and prx/).
+/// Files the relinker needs beside its input: the executable and the modules
+/// in sce_module/. One of these that is not an executable is an error.
 fn is_relinker_input(path: &str) -> bool {
-    if path == "eboot.bin" {
-        return true;
-    }
+    path == "eboot.bin" || module_dir_file(path).is_some_and(is_module_name)
+}
+
+/// Files to unwrap into source/ if they turn out to be a SELF or an ELF. A
+/// module directory can also hold files that are no modules, such as the
+/// .DS_Store and ._libc.prx that macOS leaves behind; like the relinker,
+/// tell those apart by their content and not by their name.
+fn may_be_executable(path: &str) -> bool {
+    is_relinker_input(path) || module_dir_file(path).is_some() || is_game_module(path)
+}
+
+/// The name of a file directly inside sce_module/, or inside one of the
+/// other names the relinker accepts for it, sce_modules/ and prx/.
+fn module_dir_file(path: &str) -> Option<&str> {
     match path.split_once('/') {
-        Some(("sce_module" | "sce_modules" | "prx", rest)) => !rest.contains('/'),
-        _ => false,
+        Some(("sce_module" | "sce_modules" | "prx", name)) if !name.contains('/') => Some(name),
+        _ => None,
     }
+}
+
+/// The suffixes are the ones the relinker knows as modules.
+fn is_module_name(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    !name.starts_with('.') && [".prx", ".sprx", ".suprx", ".debug_prx"].iter().any(|suffix| name.ends_with(suffix))
 }
 
 /// A module the game ships outside sce_module/, such as Unity's
@@ -821,6 +848,95 @@ mod tests {
         assert!(!is_relinker_input("sce_module/sub/x.prx"));
         assert!(!is_relinker_input("fakelib/libSceAgc.prx"));
         assert!(!is_relinker_input("data/eboot.bin"));
+    }
+
+    #[test]
+    fn only_files_named_like_modules_are_required_in_a_module_directory() {
+        for module in ["sce_module/libc.prx", "sce_modules/a.sprx", "prx/B.PRX", "prx/c.suprx", "prx/d.debug_prx"] {
+            assert!(is_relinker_input(module), "{module}");
+        }
+        for other in ["sce_module/.DS_Store", "sce_module/._libc.prx", "sce_modules/Thumbs.db", "prx/module.elf"] {
+            assert!(!is_relinker_input(other), "{other}");
+            assert!(may_be_executable(other), "{other}");
+        }
+        for resource in ["sce_module/sub/.DS_Store", ".DS_Store", "Media/.DS_Store"] {
+            assert!(!may_be_executable(resource), "{resource}");
+        }
+    }
+
+    #[test]
+    fn package_files_that_are_no_modules_do_not_stop_the_conversion() {
+        let temp = TestDirectory::new();
+        let contents: [(&str, &[u8]); 5] = [
+            ("eboot.bin", b"\x7fELF"),
+            ("sce_module/.DS_Store", b"\0\0\0\x01Bud1"),
+            ("sce_module/._libc.prx", b"\0\x05\x16\x07"),
+            ("sce_module/libc.prx", b"\x7fELF"),
+            ("sce_module/module.elf", b"\x7fELF"),
+        ];
+        let files = contents.map(|(path, bytes)| InnerFile { path: path.to_owned(), logical: 0, size: bytes.len() as u64 });
+        let options = directory_options(PathBuf::new(), temp.0.clone());
+        let status = Status::new(false, 1, Instant::now());
+
+        let (executables, resources) = select_game_files(&files, &options).unwrap();
+        write_executables(&executables, &temp.0, &status, |file| {
+            Ok(contents.iter().find(|(path, _)| *path == file.path).unwrap().1.to_vec())
+        })
+        .unwrap();
+        status.close();
+
+        assert_eq!(
+            resources.iter().map(|f| f.path.as_str()).collect::<Vec<_>>(),
+            ["sce_module/.DS_Store", "sce_module/._libc.prx", "sce_module/module.elf"]
+        );
+        for (path, bytes) in contents {
+            assert_eq!(temp.0.join(path).exists(), bytes.starts_with(b"\x7fELF"), "{path}");
+        }
+    }
+
+    #[test]
+    fn directory_mode_copies_stray_module_directory_files_to_app0() {
+        let temp = TestDirectory::new();
+        let input = temp.0.join("game");
+        let output = temp.0.join("out");
+        fs::create_dir_all(input.join("sce_module")).unwrap();
+        fs::write(input.join("eboot.bin"), b"\x7fELF").unwrap();
+        fs::write(input.join("sce_module/libc.prx"), b"\x7fELF").unwrap();
+        fs::write(input.join("sce_module/.DS_Store"), b"\0\0\0\x01Bud1").unwrap();
+
+        run_directory(&directory_options(input, output.clone())).unwrap();
+
+        assert!(output.join("source/sce_module/libc.prx").exists());
+        assert!(!output.join("source/sce_module/.DS_Store").exists());
+        assert_eq!(fs::read(output.join("app0/sce_module/.DS_Store")).unwrap(), b"\0\0\0\x01Bud1");
+        assert!(!output.join("app0/sce_module/libc.prx").exists());
+    }
+
+    #[test]
+    fn an_oversized_file_is_an_error_only_for_a_required_module() {
+        let temp = TestDirectory::new();
+        let status = Status::new(false, 1, Instant::now());
+        let write = |path: &str| {
+            let file = InnerFile { path: path.to_owned(), logical: 0, size: MAX_EXECUTABLE_SIZE + 1 };
+            write_executables(&[&file], &temp.0, &status, |_| panic!("{path} must not be read"))
+        };
+
+        assert!(write("sce_module/dump.core").is_ok());
+        assert!(write("sce_module/libc.prx").is_err());
+        status.close();
+    }
+
+    #[test]
+    fn a_damaged_bundled_module_is_still_an_error() {
+        let temp = TestDirectory::new();
+        let input = temp.0.join("game");
+        fs::create_dir_all(input.join("sce_module")).unwrap();
+        fs::write(input.join("eboot.bin"), b"\x7fELF").unwrap();
+        fs::write(input.join("sce_module/libc.prx"), b"junk").unwrap();
+
+        let err = run_directory(&directory_options(input, temp.0.join("out"))).unwrap_err();
+
+        assert_eq!(err.to_string(), "invalid game directory: sce_module/libc.prx is neither a SELF nor an ELF");
     }
 
     #[test]
